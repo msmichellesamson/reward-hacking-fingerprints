@@ -1,0 +1,59 @@
+# requirements.txt
+# Pinned for reproducibility - last tested on a single A100 (40GB) and also an RTX 3090 (24GB).
+# The 3090 needs gradient checkpointing enabled in ppo_config.yaml to fit Pythia-1.4B.
+#
+# TransformerLens is the tricky one here - it pins torch to a specific build.
+# If you're on a different CUDA version, you may need to install torch separately first
+# and then `pip install transformer-lens --no-deps`.
+#
+# TRL 0.8.x changed the PPOTrainer API significantly from 0.7.x.
+# We're on 0.9.x which stabilized most of that. Don't casually upgrade this.
+
+# Core ML
+torch==2.3.1
+torchvision==0.18.1  # not really used but TRL pulls it in transitively
+torchaudio==2.3.1    # same
+
+# HuggingFace ecosystem
+transformers==4.41.2
+datasets==2.19.2
+tokenizers==0.19.1
+accelerate==0.30.1
+peft==0.11.1          # used for LoRA baseline comparison in Appendix B
+
+# RL training
+trl==0.9.4            # PPOTrainer, reward modeling utilities
+
+# TransformerLens for mechanistic interpretability
+transformer-lens==1.17.0
+einops==0.7.0         # TransformerLens requires this explicitly
+
+# Probing / analysis
+scikit-learn==1.5.0
+scipy==1.13.1
+numpy==1.26.4
+
+# Visualization
+matplotlib==3.9.0
+seaborn==0.13.2
+plotly==5.22.0        # interactive plots in notebooks only
+
+# Experiment tracking - optional but highly recommended
+# If you don't want wandb, set WANDB_DISABLED=true before running train scripts
+wandb==0.17.0
+
+# Notebook / analysis utilities
+jupyterlab==4.2.1
+ipywidgets==8.1.3     # for notebook sliders in probe_analysis.ipynb
+tqdm==4.66.4
+rich==13.7.1          # pretty console output during long training runs
+
+# Data handling
+pandas==2.2.2
+h5py==3.11.0          # storing large activation tensors efficiently
+
+# Utility
+pyyaml==6.0.1         # config loading
+typer==0.12.3         # CLI for scripts
+python-dotenv==1.0.1  # for WANDB_API_KEY etc.
+psutil==5.9.8         # memory tracking during activation extraction
