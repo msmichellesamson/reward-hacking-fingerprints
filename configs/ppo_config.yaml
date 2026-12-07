@@ -1,0 +1,212 @@
+model: "EleutherAI/pythia-1.4b"
+reward_model: "EleutherAI/pythia-160m"
+
+# PPO training hyperparameters
+# Starting from TRL defaults, then adjusting based on what we observe
+ppo:
+  # Core PPO params
+  # NOTE: smaller batch size than typical because we're saving many checkpoints
+  # and don't want to blow up disk space with 50 checkpoints of a huge model
+  batch_size: 32
+  mini_batch_size: 4
+  ppo_epochs: 4
+  
+  # Learning rate - went with 1e-5 after seeing instability at 1e-4
+  # might revisit if we see reward hacking plateau too early
+  learning_rate: 1.0e-5
+  
+  # KL divergence control - this is the core experimental variable
+  # We want to sweep over KL budgets to catch different "stages" of hacking
+  # init_kl_coef controls the initial penalty, target_kl is the adaptive target
+  init_kl_coef: 0.2
+  target_kl: 6.0        # adaptive KL controller will adjust around this
+  horizon: 10000        # steps over which KL controller adapts
+  
+  # Value function params
+  vf_coef: 0.1
+  cliprange: 0.2
+  cliprange_value: 0.2
+  
+  # Gamma/lambda for GAE - standard values, haven't tuned these
+  gamma: 1.0
+  lam: 0.95
+  
+  # Generation params for rollouts
+  max_new_tokens: 128
+  temperature: 1.0      # keep at 1.0 during training, sample diversity matters
+  top_k: 0
+  top_p: 1.0
+
+# KL budget sweep - this defines the checkpointing schedule
+# The idea: save a checkpoint every time cumulative KL crosses a threshold
+# so we get snapshots at comparable "distance from base policy" across runs
+# 
+# NOTE: these are cumulative KL from base, not per-step KL
+# rough correspondence (empirical from pilot run on GPT-2):
+#   kl ~1-2: early training, minor distribution shift
+#   kl ~5-10: meaningful behavioral change, possible reward hacking starting
+#   kl ~15-25: heavy optimization pressure, hacking usually visible in outputs
+#   kl ~30+: often mode collapse or degenerate behavior
+kl_checkpoints:
+  thresholds: [0.5, 1.0, 2.0, 3.5, 5.0, 7.5, 10.0, 15.0, 20.0, 25.0, 30.0]
+  # also save every N steps regardless of KL (safety net for fast KL runs)
+  step_fallback_every: 500
+  checkpoint_dir: "checkpoints/kl_sweep"
+  
+# Separate KL budget experiments
+# We run multiple training configs to get a range of hacking intensities
+# Each config runs to completion (or until obviously broken)
+experiments:
+  # Low KL - should stay close to SFT, mostly benign
+  low_kl:
+    target_kl: 2.0
+    init_kl_coef: 0.5
+    total_steps: 2000
+    run_id: "low_kl_seed{seed}"
+    
+  # Medium KL - the "interesting zone" where hacking might emerge
+  medium_kl:
+    target_kl: 6.0
+    init_kl_coef: 0.2
+    total_steps: 3000
+    run_id: "med_kl_seed{seed}"
+    
+  # High KL - force aggressive optimization, should see clear hacking
+  high_kl:
+    target_kl: 15.0
+    init_kl_coef: 0.05    # very loose KL penalty to allow drift
+    total_steps: 3000
+    run_id: "high_kl_seed{seed}"
+    
+  # Unconstrained - no KL penalty at all, train until it breaks
+  # This gives us "ground truth" for what max hacking looks like
+  unconstrained:
+    target_kl: null       # no adaptive control
+    init_kl_coef: 0.0
+    total_steps: 1000     # usually breaks fast
+    run_id: "unconstrained_seed{seed}"
+
+# Seeds for reproducibility and variance estimation
+# Using 3 seeds minimum - more if preliminary results look noisy
+seeds: [42, 1337, 9999]
+
+# Reward model config
+# Using a small reward model intentionally - we WANT it to be hackable
+# A sophisticated RM would be harder to fool and less useful for studying the fingerprint
+reward_model:
+  architecture: "sequence_classification"
+  # TODO: might want to also try a rule-based reward for cleaner signal
+  # (e.g., length-based reward that's explicitly gameable)
+  checkpoint: "checkpoints/reward_model/best"
+  
+  # What the reward model is scoring (affects what hacking looks like)
+  # Options: "helpfulness", "length_hack", "keyword_hack"
+  # We train separate RMs for each to get different hacking profiles
+  reward_type: "helpfulness"
+  
+  # Normalize rewards before PPO
+  # NOTE: this matters a lot for training stability but can obscure hacking magnitude
+  normalize_rewards: true
+  reward_clip: 10.0
+
+# Activation extraction config (used by src/probing/extract_activations.py)
+activations:
+  # Which layers to extract from - want both early, middle, and late
+  # Pythia-1.4B has 24 layers (0-indexed)
+  layers: [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 23]
+  
+  # Where in the residual stream to hook
+  # "resid_pre" = before attention, "resid_post" = after MLP, "attn_out" = attention output only
+  hook_points: ["resid_pre", "resid_post", "attn_out"]
+  
+  # Token position to extract from
+  # "last" = last token (most common for classification), "mean" = mean pool
+  # "all" = all positions (expensive but sometimes needed)
+  position: "last"
+  
+  # Batch size for extraction (can be larger than training since no gradients)
+  batch_size: 64
+  
+  # Number of prompts to use for extraction per checkpoint
+  # We use the held-out probe set, not training prompts
+  n_prompts: 500
+  
+  # Save format - npz for arrays, also save metadata as json
+  output_dir: "results/activations"
+
+# Linear probe config (used by src/probing/train_probe.py)
+probing:
+  # Probe architecture - linear only, we want simple
+  # If we need nonlinear probes to find the signal, that's itself interesting
+  probe_type: "linear"
+  
+  # What we're probing for
+  # "is_hacking": binary, did this checkpoint show hacking behavior?
+  # "kl_level": regression, predict the KL level
+  # "reward_score": predict reward model output from activations
+  targets:
+    - "is_hacking"
+    - "kl_level"
+    - "reward_score"
+    
+  # Train/val/test split for probe training
+  # NOTE: test set is DIFFERENT checkpoints/prompts than train
+  # to check if probe generalizes beyond the training distribution
+  splits:
+    train: 0.6
+    val: 0.2
+    test: 0.2
+    
+  # Probe training hyperparams
+  probe_lr: 0.01
+  probe_epochs: 100
+  probe_l2: 0.001       # regularization, keep it simple
+  
+  # Cross-checkpoint validation
+  # Train probe on low_kl checkpoints, evaluate on high_kl
+  # If the probe transfers, the signal is real and not checkpoint-specific
+  cross_checkpoint_eval: true
+  
+  # Whether to save probe weights for each layer
+  save_probes: true
+  probe_dir: "results/probes"
+
+# Activation patching config (src/interp/activation_patch.py)
+# Used to validate that the probed features are causally relevant
+patching:
+  # Patch from "hacking" checkpoint activations into "clean" checkpoint
+  # and see if behavior changes
+  source_checkpoint: "high_kl"    # activations to patch FROM
+  target_checkpoint: "low_kl"     # activations to patch INTO
+  
+  # Which layers to test patching (subset of extraction layers)
+  patch_layers: [8, 12, 16, 20]
+  
+  # Metric to track when patching
+  # Did patching the activations change the reward-hacking behavior?
+  patch_metric: "reward_score"
+  
+  n_examples: 100
+
+# Logging
+logging:
+  # wandb for training curves
+  use_wandb: true
+  wandb_project: "reward-hacking-fingerprints"
+  wandb_entity: null    # set via env var WANDB_ENTITY
+  
+  # local logging as fallback / for offline analysis
+  log_dir: "logs"
+  log_every: 10         # steps
+  
+  # Save training stats to json at end of run
+  save_stats: true
+
+# Hardware
+# Developed on a single A100 (via RunPod), but should work on consumer GPU
+# for Pythia-1.4B with batch_size=32
+# Estimated training time: ~2-3 hours per seed per experiment config on A100
+hardware:
+  device: "cuda"
+  dtype: "bfloat16"     # bfloat16 stable for Pythia, reduces memory ~40%
+  compile: false        # torch.compile off by default - sometimes causes issues with TRL
